@@ -9,6 +9,12 @@ import {
   informationReadFilter,
   verifyInformationReadResult,
   compactDealWriteResult,
+  compactDealSearchResult,
+  compactDealReadResult,
+  dealReadWindow,
+  verifyBriefReadResult,
+  resolveArtifactContentFile,
+  mimeTypeForFile,
   ensureIdempotencyKey,
   prepareDealCommand,
   validateCommandOrigin,
@@ -73,7 +79,10 @@ test("applies the human subjective view rule to initial Information on create", 
 
 test("builds progressive Deal read and search paths", () => {
   assert.equal(buildDealSearchPath("Acme AI", { state: "active", limit: 5 }), "/api/occam/deals?q=Acme+AI&state=active&limit=5");
-  assert.equal(buildDealReadPath("deal/id", "overview"), "/api/occam/deals/deal%2Fid");
+  assert.equal(buildDealReadPath("deal/id", "overview"), "/api/occam/deals/deal%2Fid?expand=artifacts");
+  assert.equal(buildDealReadPath("deal-id", "brief"), "/api/occam/deals/deal-id?view=brief");
+  assert.equal(buildDealReadPath("deal-id", "history", undefined, { limit: 40, before: 900 }), "/api/occam/deals/deal-id?expand=feed&limit=40&before=900");
+  assert.throws(() => buildDealReadPath("deal-id", "brief", { q: "ARR" }), /already indexes every Information record/);
   assert.equal(buildDealReadPath("deal-id", "all"), "/api/occam/deals/deal-id?expand=information,artifacts,chat,feed");
 });
 
@@ -247,4 +256,121 @@ test("filters search by pipeline status and requires Core to confirm it", () => 
   assert.throws(() => verifyDealSearchResult(old, { status: "Invested" }), /did not confirm the requested status filter/);
   const current = { deals: [], search: { filters: { status: ["Invested"] } } };
   assert.equal(verifyDealSearchResult(current, { status: ["Invested"] }), current);
+});
+
+test("search returns one compact row per Deal and keeps the search envelope", () => {
+  const full = {
+    workflow_guidance: "guidance",
+    search: { query: "acme", has_more: false, returned: 2 },
+    deals: [
+      {
+        id: "a",
+        companyName: "Acme",
+        pipelineStatus: "First Meeting",
+        stage: "",
+        ownerName: "Ada",
+        website: "https://acme.example",
+        driveFolderUrl: "https://drive.example/folder",
+        createdAt: "2026-11-20 10:00:00+00",
+        lastActivityAt: "2026-11-24 10:00:00+00",
+        facets: { sector: { en: "Developer Tools", zh: "开发者工具" }, manualTags: ["x"] },
+        summary: {
+          description: { en: `Acme builds ${"tooling ".repeat(60)}`, zh: "中文" },
+          roundSize: { amount: "1000000", note: { en: "long", zh: "长" } },
+        },
+        searchMatch: { queryFields: ["companyName"], sectorFields: [] },
+      },
+      { id: "b", companyName: "Beta", summary: { description: "plain text" }, investmentDate: "2026-10-09", facets: { sector: { zh: "仅中文" } } },
+    ],
+  };
+  const compact = compactDealSearchResult(full);
+  assert.equal(compact.workflow_guidance, "guidance");
+  assert.equal(compact.search.view, "compact");
+  assert.match(compact.search.viewHint, /--full/);
+  assert.equal(compact.search.has_more, false);
+  const [a, b] = compact.deals;
+  assert.deepEqual(Object.keys(a).sort(), ["companyName", "createdAt", "description", "id", "lastActivityAt", "ownerName", "pipelineStatus", "searchMatch", "sector", "stage", "website"].sort());
+  assert.equal(a.sector, "Developer Tools");
+  assert.equal(a.stage, null);
+  assert.equal(a.createdAt, "2026-11-20");
+  assert.ok(a.description.length <= 200 && a.description.endsWith("…"));
+  assert.equal(b.description, "plain text");
+  assert.equal(b.sector, "仅中文");
+  assert.equal(b.investmentDate, "2026-10-09");
+  assert.doesNotMatch(JSON.stringify(compact.deals), /drive\.example|roundSize|manualTags|开发者工具/);
+  assert.match(compactDealSearchResult(full, { fullHint: "full: true" }).search.viewHint, /full: true/);
+  assert.equal(compactDealSearchResult({ error: "x" }).error, "x");
+});
+
+test("overview replaces the raw artifact expansion with a file index", () => {
+  const result = {
+    page: { id: "d", page: { description: "x" } },
+    artifacts: [{ artifact_id: "f1", artifactId: "f1", version: 2, title: "Notes.html", kind: "memo", mime_type: "text/html", mimeType: "text/html", created_at: "2026-11-21T10:00:00Z", metadata: { big: "x".repeat(500) } }],
+    artifactsWindow: { total: 30, returned: 1 },
+  };
+  const cli = compactDealReadResult(result, { dealId: "d", detail: "overview" });
+  assert.equal(cli.artifacts, undefined);
+  assert.deepEqual(cli.page, result.page);
+  assert.deepEqual(cli.files, [{ artifactId: "f1", version: 2, title: "Notes.html", kind: "memo", mimeType: "text/html", createdAt: "2026-11-21", readWith: "llama deal read d --artifact f1" }]);
+  assert.deepEqual(cli.filesWindow, { total: 30, returned: 1 });
+  const mcp = compactDealReadResult(result, { dealId: "d", detail: "overview", surface: "mcp" });
+  assert.match(mcp.files[0].readWith, /read_deal .*artifactId: "f1"/);
+  const files = { artifacts: result.artifacts };
+  assert.equal(compactDealReadResult(files, { dealId: "d", detail: "files" }), files);
+});
+
+test("filtered Information reads return a Page header and snippet-sized text matches", () => {
+  const page = { id: "d", pipelineStatus: "Diligence", revision: 7, updatedAt: "t", page: { companyName: "Acme", whatTheyDo: "x".repeat(5000) } };
+  const big = { content: "y".repeat(4000) };
+  const result = {
+    page,
+    information: [
+      { id: "r1", value: big, match: { snippets: ["…ARR…"] } },
+      { id: "r2", value: { claim: "short ARR claim" }, match: { snippets: ["…ARR…"] } },
+      { id: "r3", value: { omitted: true, chars: 9000 }, match: { snippets: ["…ARR…"] } },
+    ],
+    informationFilter: { q: "ARR" },
+  };
+  const q = compactDealReadResult(result, { dealId: "d", filter: { q: "ARR" } });
+  assert.deepEqual({ ...q.page, omitted: undefined }, { id: "d", companyName: "Acme", pipelineStatus: "Diligence", revision: 7, updatedAt: "t", omitted: undefined });
+  assert.match(q.page.omitted, /Full Live Page/);
+  assert.deepEqual(q.information[0].value, { omitted: true, chars: JSON.stringify(big).length, readWith: "llama deal read d --information-id r1" });
+  assert.deepEqual(q.information[1].value, { claim: "short ARR claim" });
+  assert.deepEqual(q.information[2].value, { omitted: true, chars: 9000 });
+  const byType = compactDealReadResult(result, { dealId: "d", filter: { types: ["founder_claim"] } });
+  assert.equal(byType.information[0].value, big, "type reads keep values Core returned");
+  const byId = compactDealReadResult(result, { dealId: "d", filter: { ids: ["r1"], q: "ARR" } });
+  assert.equal(byId.information[0].value, big, "id reads always keep full values");
+  assert.equal(byId.page.revision, 7);
+});
+
+test("detail reads window rows; brief requires Core to confirm the view", () => {
+  assert.deepEqual(dealReadWindow({ limit: "30000" }), { limit: 200 });
+  assert.deepEqual(dealReadWindow({ limit: 40, before: "12" }), { limit: 40, before: 12 });
+  assert.deepEqual(dealReadWindow({}), {});
+  assert.throws(() => dealReadWindow({ limit: "0" }), /positive integer/);
+  assert.throws(() => dealReadWindow({ limit: true }), /positive integer/);
+  assert.throws(() => dealReadWindow({ before: "x" }), /event_seq/);
+  const brief = { view: "brief", brief: "text" };
+  assert.equal(verifyBriefReadResult(brief), brief);
+  assert.throws(() => verifyBriefReadResult({ page: {} }), /requires a newer Llama Command server/);
+});
+
+test("artifact.put contentFile becomes contentBase64 with inferred type and title", async () => {
+  const read = async () => Buffer.from("<h1>Memo</h1>");
+  const base = { operation: "artifact.put", dealId: "d", kind: "memo", origin: { kind: "agent" } };
+  const resolved = await resolveArtifactContentFile({ ...base, contentFile: "/tmp/reports/Acme memo.html" }, read);
+  assert.equal(resolved.contentFile, undefined);
+  assert.equal(resolved.mimeType, "text/html");
+  assert.equal(resolved.title, "Acme memo.html");
+  assert.equal(Buffer.from(resolved.contentBase64, "base64").toString(), "<h1>Memo</h1>");
+  const explicit = await resolveArtifactContentFile({ ...base, contentFile: "notes.bin", mimeType: "text/plain", title: "Notes" }, read);
+  assert.equal(explicit.mimeType, "text/plain");
+  assert.equal(explicit.title, "Notes");
+  await assert.rejects(resolveArtifactContentFile({ ...base, contentFile: "x.html", contentBase64: "AA==" }, read), /not both/);
+  await assert.rejects(resolveArtifactContentFile({ ...base, contentFile: "x.unknown" }, read), /Cannot infer mimeType/);
+  const untouched = { ...base, contentBase64: "AA==" };
+  assert.equal(await resolveArtifactContentFile(untouched, read), untouched);
+  assert.equal(mimeTypeForFile("deck.PDF"), "application/pdf");
+  assert.equal(mimeTypeForFile("C:\\files\\notes.md"), "text/markdown");
 });

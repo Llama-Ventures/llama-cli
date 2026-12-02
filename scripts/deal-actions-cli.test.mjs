@@ -219,3 +219,125 @@ test("real CLI exposes exactly four Deal actions against the Core boundary", asy
   assert.match(positionalCreate.stderr, /--json <file\|-> is required/);
   assert.equal(seen.length, requestsBeforeInvalidChecks, "invalid create must fail before HTTP");
 });
+
+test("real CLI keeps Deal reads small and tells the agent which files exist", async (t) => {
+  const { mkdtemp, writeFile } = await import("node:fs/promises");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const seen = [];
+  const dealId = "11111111-1111-4111-8111-111111111111";
+  const server = http.createServer(async (req, res) => {
+    let raw = "";
+    for await (const chunk of req) raw += chunk;
+    const body = raw ? JSON.parse(raw) : null;
+    seen.push({ method: req.method, url: req.url, body });
+    res.setHeader("content-type", "application/json");
+    const url = new URL(req.url, "http://localhost");
+    if (req.url === "/api/agent/client-events") return res.end(JSON.stringify({ ok: true }));
+    if (url.pathname === "/api/occam/deals") {
+      return res.end(JSON.stringify({
+        workflow_guidance: guidance,
+        search: { query: url.searchParams.get("q"), has_more: false, returned: 1 },
+        deals: [{
+          id: dealId, companyName: "Acme", pipelineStatus: "Sourced", driveFolderUrl: "https://drive.example/x",
+          facets: { sector: { en: "Developer Tools", zh: "开发者工具" } },
+          summary: { description: { en: "Acme builds tools.", zh: "中文" }, roundSize: { amount: "1" } },
+          createdAt: "2026-11-20 10:00:00+00", lastActivityAt: "2026-11-24 10:00:00+00",
+        }],
+      }));
+    }
+    if (url.pathname === `/api/occam/deals/${dealId}`) {
+      if (url.searchParams.get("view") === "brief") {
+        return res.end(JSON.stringify({ view: "brief", page: { id: dealId }, brief: "Deal Information: 1 active record", files: [], workflow_guidance: guidance }));
+      }
+      return res.end(JSON.stringify({
+        workflow_guidance: guidance,
+        page: { id: dealId, revision: 3, page: { companyName: "Acme", whatTheyDo: "x".repeat(3000) } },
+        ...(url.searchParams.get("expand")?.includes("artifacts") ? {
+          artifacts: [{ artifactId: "22222222-2222-4222-8222-222222222222", version: 1, title: "Call notes.html", kind: "memo", mimeType: "text/html", created_at: "2026-11-21T00:00:00Z" }],
+        } : {}),
+        ...(url.searchParams.get("information_q") ? {
+          information: [{ id: "33333333-3333-4333-8333-333333333333", value: { content: "z".repeat(3000) }, match: { snippets: ["…ARR…"] } }],
+          informationFilter: { q: url.searchParams.get("information_q"), matched: 1, returned: 1 },
+        } : {}),
+      }));
+    }
+    if (url.pathname === "/api/occam/deals/commands") {
+      return res.end(JSON.stringify({ ok: true, workflow_guidance: guidance, request: { body } }));
+    }
+    res.statusCode = 404;
+    res.end(JSON.stringify({ error: "not found" }));
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => server.close());
+  const baseUrl = `http://127.0.0.1:${server.address().port}`;
+  const lastDeal = () => [...seen].reverse().find((entry) => entry.url.startsWith("/api/occam/deals"));
+
+  const compact = await runCli(baseUrl, ["deal", "search", "acme"]);
+  assert.equal(compact.code, 0, compact.stderr);
+  const compactBody = JSON.parse(compact.stdout);
+  assert.equal(compactBody.search.view, "compact");
+  assert.equal(compactBody.workflow_guidance, guidance);
+  assert.deepEqual(
+    { name: compactBody.deals[0].companyName, sector: compactBody.deals[0].sector, created: compactBody.deals[0].createdAt },
+    { name: "Acme", sector: "Developer Tools", created: "2026-11-20" },
+  );
+  assert.equal(compactBody.deals[0].driveFolderUrl, undefined);
+
+  const full = await runCli(baseUrl, ["deal", "search", "--full", "acme"]);
+  assert.equal(full.code, 0, full.stderr);
+  const fullBody = JSON.parse(full.stdout);
+  assert.equal(fullBody.search.query, "acme", "a word after --full stays in the query");
+  assert.equal(fullBody.deals[0].driveFolderUrl, "https://drive.example/x");
+
+  const overview = await runCli(baseUrl, ["deal", "read", dealId]);
+  assert.equal(overview.code, 0, overview.stderr);
+  const overviewBody = JSON.parse(overview.stdout);
+  assert.equal(overviewBody.artifacts, undefined);
+  assert.equal(overviewBody.files[0].title, "Call notes.html");
+  assert.equal(overviewBody.files[0].readWith, `llama deal read ${dealId} --artifact 22222222-2222-4222-8222-222222222222`);
+  assert.equal(overviewBody.page.page.whatTheyDo.length, 3000, "overview keeps the full Page");
+
+  const brief = await runCli(baseUrl, ["deal", "read", dealId, "--detail", "brief"]);
+  assert.equal(brief.code, 0, brief.stderr);
+  assert.equal(JSON.parse(brief.stdout).brief, "Deal Information: 1 active record");
+  assert.equal(new URL(lastDeal().url, baseUrl).searchParams.get("view"), "brief");
+
+  const targeted = await runCli(baseUrl, ["deal", "read", dealId, "--information-q", "ARR"]);
+  assert.equal(targeted.code, 0, targeted.stderr);
+  const targetedBody = JSON.parse(targeted.stdout);
+  assert.equal(targetedBody.page.page, undefined);
+  assert.equal(targetedBody.page.companyName, "Acme");
+  assert.equal(targetedBody.information[0].value.omitted, true);
+  assert.deepEqual(targetedBody.information[0].match.snippets, ["…ARR…"]);
+
+  const history = await runCli(baseUrl, ["deal", "read", dealId, "--detail", "history", "--limit", "30000", "--before", "90"]);
+  assert.equal(history.code, 0, history.stderr);
+  const historyUrl = new URL(lastDeal().url, baseUrl);
+  assert.equal(historyUrl.searchParams.get("limit"), "200");
+  assert.equal(historyUrl.searchParams.get("before"), "90");
+
+  const before = seen.filter((entry) => entry.url.startsWith("/api/occam/deals")).length;
+  const contentOption = await runCli(baseUrl, ["deal", "read", dealId, "--offset", "10"]);
+  assert.notEqual(contentOption.code, 0);
+  assert.match(contentOption.stderr, /--offset only apply to --artifact <artifactId> reads/);
+  assert.match(contentOption.stderr, /--limit N keeps the newest N rows/);
+  const unknownDetail = await runCli(baseUrl, ["deal", "read", dealId, "--detail", "everything"]);
+  assert.match(unknownDetail.stderr, /Unknown detail: everything/);
+  assert.equal(seen.filter((entry) => entry.url.startsWith("/api/occam/deals")).length, before, "invalid reads fail before HTTP");
+
+  const dir = await mkdtemp(join(tmpdir(), "llama-cli-artifact-"));
+  const htmlPath = join(dir, "Acme memo.html");
+  await writeFile(htmlPath, "<h1>Acme</h1>");
+  const write = await runCli(baseUrl, ["deal", "write", "--json", "-"], JSON.stringify({
+    operation: "artifact.put", dealId, kind: "memo", contentFile: htmlPath,
+    origin: { kind: "user", originalUserUtterance: "Attach this memo to Acme." },
+  }));
+  assert.equal(write.code, 0, write.stderr);
+  const sent = lastDeal().body;
+  assert.equal(sent.contentFile, undefined);
+  assert.equal(sent.mimeType, "text/html");
+  assert.equal(sent.title, "Acme memo.html");
+  assert.equal(Buffer.from(sent.contentBase64, "base64").toString(), "<h1>Acme</h1>");
+  assert.match(sent.idempotencyKey, /^cli:/);
+});

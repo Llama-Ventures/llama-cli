@@ -65,6 +65,11 @@ test("MCP publishes exactly four Deal tools", async () => {
   assert.equal(read.inputSchema.properties.informationQuery.maxLength, 200);
   assert.ok(read.inputSchema.properties.informationTypes);
   assert.match(read.description, /Prefer these over detail=memory/);
+  assert.match(read.description, /Start with detail=brief/);
+  assert.ok(read.inputSchema.properties.detail.enum.includes("brief"));
+  assert.equal(read.inputSchema.properties.before.type, "integer");
+  assert.equal(search.inputSchema.properties.full.type, "boolean");
+  assert.match(search.description, /full: true for complete Core rows/);
 });
 
 test("MCP publishes Deal Memory as a separate two-tool domain", async () => {
@@ -215,4 +220,67 @@ test("write_deal and wiki_save each name the other as the alternative destinatio
   assert.match(writeDeal.description, /not tied to one company belongs in wiki_save/);
   assert.match(wikiSave.description, /not tied to one company/);
   assert.match(wikiSave.description, /Deal Artifact \(write_deal artifact\.put\)/);
+});
+
+test("MCP search is compact by default and read_deal offers brief, file index and row windows", async (t) => {
+  const { default: http } = await import("node:http");
+  const { Client } = await import("@modelcontextprotocol/sdk/client/index.js");
+  const { StdioClientTransport } = await import("@modelcontextprotocol/sdk/client/stdio.js");
+  const dealId = "11111111-1111-4111-8111-111111111111";
+  const urls = [];
+  const server = http.createServer(async (req, res) => {
+    for await (const _ of req) { /* drain */ }
+    urls.push(req.url);
+    res.setHeader("content-type", "application/json");
+    const url = new URL(req.url, "http://localhost");
+    if (url.pathname === "/api/occam/deals") {
+      return res.end(JSON.stringify({
+        search: { has_more: false }, workflow_guidance: "g",
+        deals: [{ id: dealId, companyName: "Acme", driveFolderUrl: "https://drive.example/x", summary: { description: { en: "Tools.", zh: "工具" } } }],
+      }));
+    }
+    if (url.searchParams.get("view") === "brief") return res.end(JSON.stringify({ view: "brief", brief: "text", files: [] }));
+    res.end(JSON.stringify({
+      page: { id: dealId },
+      artifacts: [{ artifactId: "22222222-2222-4222-8222-222222222222", title: "Memo.html", mimeType: "text/html", version: 1 }],
+    }));
+  });
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => server.close());
+  const client = new Client({ name: "compact-read-test", version: "1" });
+  const transport = new StdioClientTransport({
+    command: process.execPath,
+    args: ["bin/llama-mcp.mjs"],
+    cwd: new URL("..", import.meta.url).pathname,
+    env: { ...process.env, LLAMA_API_URL: `http://127.0.0.1:${server.address().port}`, LLAMA_TOKEN: "llc_local_contract_test_token", LLAMA_NO_TELEMETRY: "1" },
+    stderr: "pipe",
+  });
+  t.after(() => client.close());
+  await client.connect(transport);
+  const text = (result) => result.content.find(block => block.type === "text").text;
+  const lastDealUrl = () => [...urls].reverse().find(url => url.startsWith("/api/occam/deals"));
+
+  const compact = JSON.parse(text(await client.callTool({ name: "search_deals", arguments: { q: "acme" } })));
+  assert.equal(compact.search.view, "compact");
+  assert.match(compact.search.viewHint, /full: true/);
+  assert.equal(compact.deals[0].description, "Tools.");
+  assert.equal(compact.deals[0].driveFolderUrl, undefined);
+  const full = JSON.parse(text(await client.callTool({ name: "search_deals", arguments: { q: "acme", full: true } })));
+  assert.equal(full.deals[0].driveFolderUrl, "https://drive.example/x");
+
+  const overview = JSON.parse(text(await client.callTool({ name: "read_deal", arguments: { dealId } })));
+  assert.equal(overview.artifacts, undefined);
+  assert.match(overview.files[0].readWith, /artifactId: "22222222-2222-4222-8222-222222222222"/);
+  assert.match(lastDealUrl(), /expand=artifacts/);
+
+  const brief = JSON.parse(text(await client.callTool({ name: "read_deal", arguments: { dealId, detail: "brief" } })));
+  assert.equal(brief.brief, "text");
+
+  const history = await client.callTool({ name: "read_deal", arguments: { dealId, detail: "history", limit: 30000, before: 5 } });
+  assert.ok(!history.isError, text(history));
+  assert.match(lastDealUrl(), /expand=feed&limit=200&before=5/);
+
+  const misuse = await client.callTool({ name: "read_deal", arguments: { dealId, detail: "conversation", offset: 10 } });
+  assert.equal(misuse.isError, true);
+  assert.match(text(misuse), /offset only apply to artifactId reads/);
 });

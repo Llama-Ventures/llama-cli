@@ -41,14 +41,16 @@ Authentication is discovered in this order:
 
 ```bash
 llama deal search "Acme" --limit 10
-llama deal read <dealId> --detail overview
+llama deal read <dealId> --detail brief
 llama deal create --json create.json
 llama deal write --json write.json
 ```
 
-`read` is progressive:
+`read` is progressive. `--detail brief` answers most questions in one read;
+the default overview returns the full Live Page plus a file index:
 
 ```bash
+llama deal read <dealId>
 llama deal read <dealId> --detail memory
 llama deal read <dealId> --detail files
 llama deal read <dealId> --detail conversation
@@ -56,7 +58,7 @@ llama deal read <dealId> --detail history
 llama deal read <dealId> --detail all
 ```
 
-The Live Deal Page is always returned. Expand only what the task needs.
+Detail reads return the Live Deal Page; `brief` and filtered Information reads return a Page header instead. Expand only what the task needs.
 
 ### Search by topic or sector
 
