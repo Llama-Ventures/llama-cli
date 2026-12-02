@@ -154,8 +154,10 @@ then order by investmentDate / markedInvestedAt.
 Use short keywords. searchMatch lists matched fields; search.has_more means
 results are truncated. On zero matches, try broader or alternative wording.
 Search returns compact rows (name, status, owner, sector, one-line description,
-dates); add --full for complete Core rows. Read candidate Deals to verify
-categories and substantive claims.
+dates); add --full for complete Core rows. Search --limit accepts 1-2000
+(default 10); compact rows make a full scan cheap, e.g. to find recently created
+Deals: llama deal search --state active --limit 2000, then filter createdAt.
+Read candidate Deals to verify categories and substantive claims.
 
 Read a Deal progressively:
   llama deal read <dealId> --detail brief      start here to answer questions: every
@@ -163,8 +165,9 @@ Read a Deal progressively:
                                                in one language, and the Deal's files
   llama deal read <dealId>                     overview: the full Live Page plus a file
                                                index; use it before editing the Page
-  --detail memory|files|conversation|history|all expand one resource. --limit N
-  keeps the newest N rows of each expansion (at most 200); --before SEQ pages
+  --detail memory|files|conversation|history|all expand one resource. On deal
+  read, --limit N keeps the newest N rows of each expansion (at most 200; this
+  is not the search limit); --before SEQ pages
   history back from feedWindow.nextBefore.
 Every file row carries readWith: the exact command that reads its text.
 
