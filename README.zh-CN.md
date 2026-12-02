@@ -32,14 +32,16 @@ llama auth status
 
 ```bash
 llama deal search "Acme" --limit 10
-llama deal read <dealId> --detail overview
+llama deal read <dealId> --detail brief
 llama deal create --json create.json
 llama deal write --json write.json
 ```
 
-`read` 是渐进式读取：
+`read` 是渐进式读取。`--detail brief` 一次读取即可回答大多数问题；
+默认的 overview 返回完整 Live Page 和文件索引：
 
 ```bash
+llama deal read <dealId>
 llama deal read <dealId> --detail memory
 llama deal read <dealId> --detail files
 llama deal read <dealId> --detail conversation
@@ -47,7 +49,7 @@ llama deal read <dealId> --detail history
 llama deal read <dealId> --detail all
 ```
 
-Live Deal Page 永远返回；只有任务需要时才展开其他内容。
+detail 读取会返回 Live Deal Page；`brief` 和按条件筛选的 Information 读取只返回 Page 摘要。只有任务需要时才展开其他内容。
 
 ### 按主题或行业查找
 

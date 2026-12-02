@@ -6,6 +6,35 @@ this project adheres to [Semantic Versioning](https://semver.org).
 
 ## [Unreleased]
 
+## [2.14.0] - 2026-12-02
+
+### Added
+
+- `llama deal read <dealId> --detail brief` (MCP `read_deal` detail `brief`): one
+  read that indexes every Information record, shows the visible Page in one
+  language and lists the Deal's files. Requires a Llama Command server that
+  serves `view=brief`; an older server is rejected rather than shown as a brief.
+- The default overview read now carries a `files` index (title, kind, type,
+  date, version) with the exact `readWith` command for each file, so agents can
+  find meeting notes, memos and transcripts without a separate files read.
+- `llama deal search --full` (MCP `full: true`) returns complete Core rows.
+- `--limit N` and `--before SEQ` on Deal detail reads (MCP `limit`, `before`):
+  newest N rows per expansion (at most 200) and history paging.
+- `artifact.put` from the CLI accepts `contentFile` instead of `contentBase64`;
+  the CLI reads the file and infers `mimeType` and `title` when absent.
+
+### Changed
+
+- `llama deal search` and MCP `search_deals` return compact rows by default
+  (name, status, stage, owner, sector, one-line description, website, dates,
+  match fields).
+- Filtered Information reads return a Page header instead of the whole Live
+  Page. In text reads (`--information-q`), a matched value over 1,500
+  characters is replaced by its snippets and a `readWith` id read.
+- Content options without an artifact (`--offset`, `--version`, `--sha256`,
+  `--format`, `--output`) fail with a message that names them and explains the
+  row-window options, instead of "Content options require artifactId".
+
 ## [2.13.0] - 2026-11-25
 
 ### Added

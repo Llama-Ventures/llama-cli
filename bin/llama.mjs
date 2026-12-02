@@ -41,9 +41,15 @@ import {
   informationReadFilter,
   verifyDealSearchResult,
   verifyInformationReadResult,
+  verifyBriefReadResult,
+  compactDealSearchResult,
+  compactDealReadResult,
   compactDealWriteResult,
+  dealReadWindow,
   prepareDealCommand,
   readJsonInput,
+  resolveArtifactContentFile,
+  DEAL_READ_DETAILS,
 } from "../lib/deal-actions.mjs";
 import {
   buildDealMemoryPath,
@@ -58,8 +64,8 @@ const { version: PKG_VERSION } = requireFromHere("../package.json");
 const HELP_ROOT = `Llama Command CLI 2 — small authenticated tools for agents.
 
 Deal has exactly four actions:
-  llama deal search [query] [--sector <text>] [--status <status>] [--state active|archived|trashed] [--limit 10]
-  llama deal read <dealId> [--detail overview|memory|files|conversation|history|all]
+  llama deal search [query] [--sector <text>] [--status <status>] [--state active|archived|trashed] [--limit 10] [--full]
+  llama deal read <dealId> [--detail brief|overview|memory|files|conversation|history|all] [--limit N] [--before SEQ]
   llama deal create --json <file|->
   llama deal write --json <file|->
 
@@ -129,8 +135,8 @@ Wiki publication requires the user's request or authorization.`;
 const HELP_DEAL = `Llama Command CLI 2 — Deal contract
 
 Exactly four actions:
-  llama deal search [query] [--sector <text>] [--status <status>] [--state active|archived|trashed] [--limit 10]
-  llama deal read <dealId> [--detail overview|memory|files|conversation|history|all]
+  llama deal search [query] [--sector <text>] [--status <status>] [--state active|archived|trashed] [--limit 10] [--full]
+  llama deal read <dealId> [--detail brief|overview|memory|files|conversation|history|all] [--limit N] [--before SEQ]
   llama deal create --json <file|->
   llama deal write --json <file|->
 
@@ -147,14 +153,28 @@ works alone; it requires Core API 5.42.0+. To list every invested Deal:
 then order by investmentDate / markedInvestedAt.
 Use short keywords. searchMatch lists matched fields; search.has_more means
 results are truncated. On zero matches, try broader or alternative wording.
-Read candidate Deals to verify categories and substantive claims.
+Search returns compact rows (name, status, owner, sector, one-line description,
+dates); add --full for complete Core rows. Read candidate Deals to verify
+categories and substantive claims.
+
+Read a Deal progressively:
+  llama deal read <dealId> --detail brief      start here to answer questions: every
+                                               Information record indexed, visible Page
+                                               in one language, and the Deal's files
+  llama deal read <dealId>                     overview: the full Live Page plus a file
+                                               index; use it before editing the Page
+  --detail memory|files|conversation|history|all expand one resource. --limit N
+  keeps the newest N rows of each expansion (at most 200); --before SEQ pages
+  history back from feedWindow.nextBefore.
+Every file row carries readWith: the exact command that reads its text.
 
 Read Information selectively (Core API 5.42.0+), instead of --detail memory:
   llama deal read <dealId> --information-q "ARR"            literal text; returns snippets
   llama deal read <dealId> --information-type founder_claim exact types, comma-separated
   llama deal read <dealId> --information-id <id>[,<id>]     full values, up to 50
-Filters combine with AND. Values over 8,000 characters in a text or type read
-come back as { omitted, chars }; read that record by id. informationFilter
+Filters combine with AND and return a Page header, not the whole Page. In a
+text read, a matched value over 1,500 characters is replaced by its snippets
+and readWith; read that record by id for the full value. informationFilter
 echoes what Core applied; matched > returned means narrow the filter. An older
 Core that ignores the filter is rejected rather than shown as filtered.
 
@@ -204,6 +224,10 @@ Revision example:
   {"operation":"artifact.put","dealId":"<uuid>","artifactId":"<existing artifact uuid>","kind":"memo","title":"Memo.html","mimeType":"text/html","contentBase64":"<complete revised file, base64>","origin":{"kind":"user","originalUserUtterance":"Revise the memo"}}
 
 artifact.put sends complete bytes as contentBase64 with the actual mimeType.
+From the CLI, give "contentFile":"/path/report.html" instead of contentBase64:
+the CLI reads the file, infers mimeType from its extension and title from its
+name when they are absent. A file or HTML about one company goes to its Deal
+this way; standalone knowledge goes to the Wiki.
 Core hosts text/html in Command; do not upload or mirror HTML to Drive.
 Non-HTML files, including original transcripts and recordings, go to the Deal's
 Drive folder; the database keeps metadata and references, not the file bytes.
@@ -838,34 +862,44 @@ async function main() {
   }
 
   if (area === "deal" && action === "search") {
-    const { flags, positional } = parseFlags(rest, ["state", "limit", "sector", "status"]);
+    const { flags, positional } = parseFlags(rest, ["state", "limit", "sector", "status", "full"]);
+    // --full is a switch; a word after it belongs to the query.
+    if (typeof flags.full === "string") positional.push(flags.full);
     // @core-api-operation GET /api/occam/deals
-    const result = await request("GET", buildDealSearchPath(positional.join(" ").trim(), flags));
-    print(verifyDealSearchResult(result, flags));
+    const result = verifyDealSearchResult(await request("GET", buildDealSearchPath(positional.join(" ").trim(), flags)), flags);
+    print(flags.full === undefined ? compactDealSearchResult(result) : result);
     return;
   }
   if (area === "deal" && action === "read") {
     const dealId = rest[0];
-    const { flags } = parseFlags(rest.slice(1), ["detail", "artifact", "version", "format", "offset", "limit", "sha256", "output", "information-id", "information-type", "information-q"]);
+    const { flags } = parseFlags(rest.slice(1), ["detail", "artifact", "version", "format", "offset", "limit", "before", "sha256", "output", "information-id", "information-type", "information-q"]);
     const filter = informationReadFilter({ ids: flags["information-id"], types: flags["information-type"], q: flags["information-q"] });
     if (flags.artifact !== undefined) {
       if (flags.detail !== undefined) throw new Error("Use --artifact or --detail, not both");
+      if (flags.before !== undefined) throw new Error("--before pages Deal history; it does not apply to --artifact reads");
       if (filter) throw new Error("Use --artifact or --information-*, not both");
       // @core-api-operation GET /api/occam/deals/{dealId}/artifacts/{artifactId}
       const result = await request("GET", buildArtifactReadPath(dealId, flags.artifact, flags));
       print(await saveContentSource(result, flags.output));
     } else {
-      if (["version", "format", "offset", "limit", "sha256", "output"].some(key => flags[key] !== undefined)) throw new Error("Content options require --artifact");
+      const contentOptions = ["version", "format", "offset", "sha256", "output"].filter(key => flags[key] !== undefined);
+      if (contentOptions.length) {
+        throw new Error(`${contentOptions.map(key => `--${key}`).join(", ")} only apply to --artifact <artifactId> reads. For Deal reads, --limit N keeps the newest N rows per expansion and --before SEQ pages history.`);
+      }
+      const detail = flags.detail === true || flags.detail === undefined ? "overview" : flags.detail;
+      if (!DEAL_READ_DETAILS.includes(detail)) throw new Error(`Unknown detail: ${detail}. Use ${DEAL_READ_DETAILS.join("|")}`);
+      const window = dealReadWindow({ limit: flags.limit, before: flags.before });
       // @core-api-operation GET /api/occam/deals/{dealId}
-      const result = await request("GET", buildDealReadPath(dealId, flags.detail === true ? "overview" : flags.detail || "overview", filter));
-      print(verifyInformationReadResult(result, filter));
+      const result = await request("GET", buildDealReadPath(dealId, detail, filter, window));
+      if (detail === "brief") print(verifyBriefReadResult(result));
+      else print(compactDealReadResult(verifyInformationReadResult(result, filter), { dealId, detail, filter, surface: "cli" }));
     }
     return;
   }
   if (area === "deal" && ["create", "write"].includes(action)) {
     const { flags } = parseFlags(rest, ["json"]);
     const input = await readJsonInput(flags.json);
-    const command = prepareDealCommand(action, input);
+    const command = prepareDealCommand(action, action === "write" ? await resolveArtifactContentFile(input) : input);
     const response = await request("POST", "/api/occam/deals/commands", command);
     print(compactDealWriteResult(command, response));
     return;
