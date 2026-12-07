@@ -6,6 +6,14 @@ this project adheres to [Semantic Versioning](https://semver.org).
 
 ## [Unreleased]
 
+## [2.15.0] - 2026-12-06
+
+### Changed
+
+- The `write_deal` MCP description and `llama help deal` now say how to archive,
+  trash or restore a Deal: `page.patch` with `state` set to `archived`,
+  `trashed` or `active`. There is no separate delete.
+
 ## [2.14.0] - 2026-12-02
 
 ### Added
